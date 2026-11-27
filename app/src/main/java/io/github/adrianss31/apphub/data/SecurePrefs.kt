@@ -64,9 +64,27 @@ class SecurePrefs(context: Context) {
         }
 
     var autoBackupKeepCount: Int
-        get() = prefs.getInt(KEY_AUTO_BACKUP_KEEP_COUNT, 5)
+        get() = prefs.getInt(KEY_AUTO_BACKUP_KEEP_COUNT, 2)
         set(value) {
             prefs.edit().putInt(KEY_AUTO_BACKUP_KEEP_COUNT, value.coerceIn(1, 30)).apply()
+        }
+
+    var autoBackupHour: Int
+        get() = prefs.getInt(KEY_AUTO_BACKUP_HOUR, 3).coerceIn(0, 23)
+        set(value) {
+            prefs.edit().putInt(KEY_AUTO_BACKUP_HOUR, value.coerceIn(0, 23)).apply()
+        }
+
+    var autoBackupMinute: Int
+        get() = prefs.getInt(KEY_AUTO_BACKUP_MINUTE, 0).coerceIn(0, 59)
+        set(value) {
+            prefs.edit().putInt(KEY_AUTO_BACKUP_MINUTE, value.coerceIn(0, 59)).apply()
+        }
+
+    var autoBackupRequiresCharging: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_BACKUP_REQUIRES_CHARGING, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_BACKUP_REQUIRES_CHARGING, value).apply()
         }
 
     private fun encryptSecret(key: String, plaintext: String) {
@@ -124,5 +142,8 @@ class SecurePrefs(context: Context) {
         private const val KEY_AUTO_BACKUP_ENABLED = "auto_backup_enabled"
         private const val KEY_AUTO_BACKUP_INTERVAL_HOURS = "auto_backup_interval_hours"
         private const val KEY_AUTO_BACKUP_KEEP_COUNT = "auto_backup_keep_count"
+        private const val KEY_AUTO_BACKUP_HOUR = "auto_backup_hour"
+        private const val KEY_AUTO_BACKUP_MINUTE = "auto_backup_minute"
+        private const val KEY_AUTO_BACKUP_REQUIRES_CHARGING = "auto_backup_requires_charging"
     }
 }

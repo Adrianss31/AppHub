@@ -5,8 +5,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.documentfile.provider.DocumentFile
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -15,8 +18,10 @@ import io.github.adrianss31.apphub.data.AppHubDatabase
 import io.github.adrianss31.apphub.data.BackupRecordEntity
 import io.github.adrianss31.apphub.data.SecurePrefs
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class AutoBackupWorker(
@@ -132,22 +137,63 @@ class AutoBackupWorker(
 
     companion object {
         private const val WORK_NAME = "apphub_auto_backup"
+        private const val WORK_NOW_NAME = "apphub_auto_backup_now"
 
-        fun schedule(context: Context, enabled: Boolean, intervalHours: Int) {
+        fun computeInitialDelayMillis(
+            nowMillis: Long,
+            hour: Int,
+            minute: Int,
+            zone: TimeZone = TimeZone.getDefault(),
+        ): Long {
+            val cal = Calendar.getInstance(zone).apply {
+                timeInMillis = nowMillis
+                set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+                set(Calendar.MINUTE, minute.coerceIn(0, 59))
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            if (cal.timeInMillis <= nowMillis + 60_000L) {
+                cal.add(Calendar.DAY_OF_YEAR, 1)
+            }
+            return (cal.timeInMillis - nowMillis).coerceAtLeast(60_000L)
+        }
+
+        fun schedule(
+            context: Context,
+            enabled: Boolean,
+            intervalHours: Int,
+            hour: Int = 3,
+            minute: Int = 0,
+            requiresCharging: Boolean = true,
+        ) {
             val wm = WorkManager.getInstance(context.applicationContext)
             if (!enabled) {
                 wm.cancelUniqueWork(WORK_NAME)
                 return
             }
+            val constraints = Constraints.Builder()
+                .setRequiresCharging(requiresCharging)
+                .setRequiresStorageNotLow(true)
+                .build()
+            val delayMs = computeInitialDelayMillis(System.currentTimeMillis(), hour, minute)
             val req = PeriodicWorkRequestBuilder<AutoBackupWorker>(
                 intervalHours.toLong().coerceAtLeast(12L),
                 TimeUnit.HOURS,
-            ).build()
+            )
+                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                .setConstraints(constraints)
+                .build()
             wm.enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
                 req,
             )
+        }
+
+        fun runNow(context: Context) {
+            val wm = WorkManager.getInstance(context.applicationContext)
+            val req = OneTimeWorkRequestBuilder<AutoBackupWorker>().build()
+            wm.enqueueUniqueWork(WORK_NOW_NAME, ExistingWorkPolicy.REPLACE, req)
         }
     }
 }

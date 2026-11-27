@@ -1,5 +1,6 @@
 package io.github.adrianss31.apphub.ui
 
+import android.app.TimePickerDialog
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -29,6 +31,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -46,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -54,6 +58,7 @@ import io.github.adrianss31.apphub.AppHubViewModel
 import io.github.adrianss31.apphub.MainUiState
 import io.github.adrianss31.apphub.formatBytes
 import io.github.adrianss31.apphub.formatDateTime
+import java.util.Locale
 
 @Composable
 fun BackupScreen(
@@ -230,23 +235,102 @@ fun BackupScreen(
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = { pickAutoFolderLauncher.launch(null) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Scegli cartella backup")
+                    val context = LocalContext.current
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { pickAutoFolderLauncher.launch(null) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cartella")
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::runAutoBackupNow,
+                            enabled = state.autoBackupFolderName != null && state.hasSavedPassphrase,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Esegui ora")
+                        }
                     }
 
+                    Text("Frequenza", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(24 to "Ogni giorno", 72 to "Ogni 3 gg", 168 to "Settimanale").forEach { (hours, label) ->
                             FilterChip(
                                 selected = state.autoBackupIntervalHours == hours,
-                                onClick = { viewModel.setAutoBackupSchedule(hours, state.autoBackupKeepCount) },
+                                onClick = { viewModel.setAutoBackupSchedule(intervalHours = hours) },
                                 label = { Text(label) },
                             )
                         }
+                    }
+
+                    Text("Copie automatiche da conservare", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1, 2, 3, 5).forEach { count ->
+                            FilterChip(
+                                selected = state.autoBackupKeepCount == count,
+                                onClick = { viewModel.setAutoBackupSchedule(keepCount = count) },
+                                label = { Text(if (count == 1) "1 copia" else "$count copie") },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val formattedTime = String.format(
+                                Locale.getDefault(),
+                                "%02d:%02d",
+                                state.autoBackupHour,
+                                state.autoBackupMinute,
+                            )
+                            Text("Orario preferito: $formattedTime", fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Android esegue il backup nella prima finestra utile dopo quest'ora.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                TimePickerDialog(
+                                    context,
+                                    { _, h, m -> viewModel.setAutoBackupSchedule(hour = h, minute = m) },
+                                    state.autoBackupHour,
+                                    state.autoBackupMinute,
+                                    true,
+                                ).show()
+                            },
+                        ) {
+                            Text("Cambia")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Solo sotto carica", fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Consigliato per backup con video e audiolibri.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = state.autoBackupRequiresCharging,
+                            onCheckedChange = { req -> viewModel.setAutoBackupSchedule(requiresCharging = req) },
+                        )
                     }
                 }
             }

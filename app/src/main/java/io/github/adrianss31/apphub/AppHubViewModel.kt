@@ -91,7 +91,10 @@ data class MainUiState(
     val autoBackupEnabled: Boolean = false,
     val autoBackupFolderName: String? = null,
     val autoBackupIntervalHours: Int = 24,
-    val autoBackupKeepCount: Int = 5,
+    val autoBackupKeepCount: Int = 2,
+    val autoBackupHour: Int = 3,
+    val autoBackupMinute: Int = 0,
+    val autoBackupRequiresCharging: Boolean = true,
     val canInstallPackages: Boolean = false,
     val snackbarMessage: String? = null,
 )
@@ -155,6 +158,9 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                 autoBackupFolderName = folderName ?: treeUri,
                 autoBackupIntervalHours = prefs.autoBackupIntervalHours,
                 autoBackupKeepCount = prefs.autoBackupKeepCount,
+                autoBackupHour = prefs.autoBackupHour,
+                autoBackupMinute = prefs.autoBackupMinute,
+                autoBackupRequiresCharging = prefs.autoBackupRequiresCharging,
                 canInstallPackages = ApkInstaller.canRequestPackageInstalls(ctx),
             )
         }
@@ -904,18 +910,54 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         prefs.autoBackupEnabled = enabled
-        AutoBackupWorker.schedule(ctx, enabled, prefs.autoBackupIntervalHours)
+        AutoBackupWorker.schedule(
+            context = ctx,
+            enabled = enabled,
+            intervalHours = prefs.autoBackupIntervalHours,
+            hour = prefs.autoBackupHour,
+            minute = prefs.autoBackupMinute,
+            requiresCharging = prefs.autoBackupRequiresCharging,
+        )
         loadSettingsIntoState()
         showMessage(if (enabled) "Backup automatico attivato" else "Backup automatico disattivato")
     }
 
-    fun setAutoBackupSchedule(intervalHours: Int, keepCount: Int) {
+    fun setAutoBackupSchedule(
+        intervalHours: Int = prefs.autoBackupIntervalHours,
+        keepCount: Int = prefs.autoBackupKeepCount,
+        hour: Int = prefs.autoBackupHour,
+        minute: Int = prefs.autoBackupMinute,
+        requiresCharging: Boolean = prefs.autoBackupRequiresCharging,
+    ) {
         prefs.autoBackupIntervalHours = intervalHours
         prefs.autoBackupKeepCount = keepCount
+        prefs.autoBackupHour = hour
+        prefs.autoBackupMinute = minute
+        prefs.autoBackupRequiresCharging = requiresCharging
         if (prefs.autoBackupEnabled) {
-            AutoBackupWorker.schedule(ctx, true, prefs.autoBackupIntervalHours)
+            AutoBackupWorker.schedule(
+                context = ctx,
+                enabled = true,
+                intervalHours = prefs.autoBackupIntervalHours,
+                hour = prefs.autoBackupHour,
+                minute = prefs.autoBackupMinute,
+                requiresCharging = prefs.autoBackupRequiresCharging,
+            )
         }
         loadSettingsIntoState()
+    }
+
+    fun runAutoBackupNow() {
+        if (prefs.autoBackupTreeUri == null) {
+            showMessage("Scegli prima una cartella di destinazione")
+            return
+        }
+        if (prefs.savedPassphrase.isNullOrEmpty()) {
+            showMessage("Attiva prima il backup automatico con una password salvata")
+            return
+        }
+        AutoBackupWorker.runNow(ctx)
+        showMessage("Backup automatico avviato in background")
     }
 
     fun savedPassphraseOrNull(): String? = prefs.savedPassphrase

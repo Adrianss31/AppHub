@@ -22,7 +22,14 @@ class AppHubApplication : Application() {
             db.trackedAppDao().insertIgnore(DefaultCatalog.seedApps())
         }
         if (prefs.autoBackupEnabled && prefs.autoBackupTreeUri != null && !prefs.savedPassphrase.isNullOrEmpty()) {
-            AutoBackupWorker.schedule(this, true, prefs.autoBackupIntervalHours)
+            AutoBackupWorker.schedule(
+                context = this,
+                enabled = true,
+                intervalHours = prefs.autoBackupIntervalHours,
+                hour = prefs.autoBackupHour,
+                minute = prefs.autoBackupMinute,
+                requiresCharging = prefs.autoBackupRequiresCharging,
+            )
         }
     }
 }
