@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.adrianss31.apphub"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("VERSION_CODE") ?: "3").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "1.1.1"
+        versionCode = (System.getenv("VERSION_CODE") ?: "4").toInt()
+        versionName = System.getenv("VERSION_NAME") ?: "1.2.0"
     }
 
     signingConfigs {

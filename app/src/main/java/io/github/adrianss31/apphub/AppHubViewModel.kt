@@ -10,6 +10,8 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import io.github.adrianss31.apphub.backup.AutoBackupWorker
 import io.github.adrianss31.apphub.backup.BackupArchiveCodec
 import io.github.adrianss31.apphub.backup.BackupArchiveManifest
@@ -34,6 +36,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -79,6 +82,8 @@ data class MainUiState(
     val discoveredRepos: List<DiscoveredRepo> = emptyList(),
     val backupInProgress: Boolean = false,
     val backupProgressText: String? = null,
+    val autoBackupRunning: Boolean = false,
+    val autoBackupProgressText: String? = null,
     val loadedArchive: LoadedArchiveState? = null,
     val isInspectingArchive: Boolean = false,
     val restoreInProgress: Boolean = false,
@@ -140,6 +145,30 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             providerCache.collect {
                 rebuildAppList(appDao.getAll())
+            }
+        }
+        viewModelScope.launch {
+            val wm = WorkManager.getInstance(ctx)
+            combine(
+                wm.getWorkInfosForUniqueWorkFlow(AutoBackupWorker.WORK_NAME),
+                wm.getWorkInfosForUniqueWorkFlow(AutoBackupWorker.WORK_NOW_NAME),
+            ) { periodic, now -> periodic + now }.collect { infos ->
+                val active = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                val enqueuedNow = infos.firstOrNull {
+                    it.state == WorkInfo.State.ENQUEUED && AutoBackupWorker.WORK_NOW_NAME.isNotEmpty()
+                }
+                val running = active != null
+                val progressText = active?.progress?.getString(AutoBackupWorker.KEY_PROGRESS_TEXT)
+                    ?: if (running) "Backup automatico in corso..."
+                    else if (enqueuedNow != null && infos.any { AutoBackupWorker.WORK_NOW_NAME.isNotEmpty() && it.tags.contains("apphub_manual_auto_run") && it.state == WorkInfo.State.ENQUEUED }) {
+                        "Avvio backup automatico..."
+                    } else null
+                _uiState.update {
+                    it.copy(
+                        autoBackupRunning = running || progressText != null,
+                        autoBackupProgressText = progressText,
+                    )
+                }
             }
         }
     }

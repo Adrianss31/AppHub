@@ -2,6 +2,7 @@ package io.github.adrianss31.apphub.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,17 +19,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Backup
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -36,21 +33,20 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,7 +66,16 @@ import io.github.adrianss31.apphub.AppUiItem
 import io.github.adrianss31.apphub.MainUiState
 import io.github.adrianss31.apphub.formatBytes
 import io.github.adrianss31.apphub.formatDateTime
+import io.github.adrianss31.apphub.ui.theme.HubTheme
+import io.github.adrianss31.apphub.ui.theme.HubType
 
+private enum class AppFilter(val label: String) {
+    ALL("Tutte"),
+    UPDATES("Aggiornamenti"),
+    MISSING("Non installate"),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppsScreen(
     state: MainUiState,
@@ -78,79 +83,185 @@ fun AppsScreen(
     onNavigateToSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = HubTheme.colors
+    var filter by remember { mutableStateOf(AppFilter.ALL) }
     var showAddDialog by remember { mutableStateOf(false) }
     var detailsItem by remember { mutableStateOf<AppUiItem?>(null) }
 
-    val installedCount = state.apps.count { it.isInstalled }
     val updatesCount = state.apps.count { it.updateAvailable }
-    val backupReadyCount = state.apps.count { it.backupStatus.available }
     val needsPrivateToken = state.apps.any { it.entity.isPrivate } && !state.hasGithubToken
 
+    val visibleApps = remember(state.apps, filter) {
+        when (filter) {
+            AppFilter.ALL -> state.apps
+            AppFilter.UPDATES -> state.apps.filter { it.updateAvailable }
+            AppFilter.MISSING -> state.apps.filter { !it.isInstalled }
+        }
+    }
+
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.paper),
+        contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         item {
-            SummaryHeaderCard(
-                totalApps = state.apps.size,
-                installedCount = installedCount,
-                updatesCount = updatesCount,
-                backupReadyCount = backupReadyCount,
-                isRefreshing = state.isRefreshingAll,
-                isUpdatingAll = state.isUpdatingAll,
-                onRefreshAll = viewModel::refreshAllFromGitHub,
-                onUpdateAll = viewModel::updateAllOutdated,
-                onAddClick = { showAddDialog = true },
-            )
-        }
-
-        if (needsPrivateToken) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                    ),
+            // Flat editorial action strip
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
+                    EditorialActionChip(
+                        label = if (state.isRefreshingAll) "Controllo..." else "Controlla",
+                        icon = Icons.Rounded.Refresh,
+                        enabled = !state.isRefreshingAll && !state.isUpdatingAll,
+                        isPrimary = false,
+                        onClick = viewModel::refreshAllFromGitHub,
+                        modifier = Modifier.weight(1f),
+                    )
+                    EditorialActionChip(
+                        label = if (updatesCount > 0) "Aggiorna ($updatesCount)" else "Aggiornate",
+                        icon = Icons.Rounded.SystemUpdate,
+                        enabled = updatesCount > 0 && !state.isUpdatingAll && !state.isRefreshingAll,
+                        isPrimary = updatesCount > 0,
+                        onClick = viewModel::updateAllOutdated,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, colors.line, RoundedCornerShape(10.dp))
+                            .background(colors.paper)
+                            .clickable { showAddDialog = true }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Aggiungi repo",
+                            tint = colors.ink,
+                            modifier = Modifier.size(18.dp),
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Repo privati (Rewards Auto, Parkspot)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "Inserisci un GitHub Token nelle Impostazioni per scaricarli.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                    }
+                }
+
+                // Filter bar
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppFilter.entries.forEach { entry ->
+                        val active = entry == filter
+                        val suffix = when (entry) {
+                            AppFilter.ALL -> " (${state.apps.size})"
+                            AppFilter.UPDATES -> if (updatesCount > 0) " ($updatesCount)" else ""
+                            AppFilter.MISSING -> {
+                                val missing = state.apps.count { !it.isInstalled }
+                                if (missing > 0) " ($missing)" else ""
+                            }
                         }
-                        TextButton(onClick = onNavigateToSettings) {
-                            Text("Configura")
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.ink else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    if (active) colors.ink else colors.line,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .clickable { filter = entry }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = entry.label + suffix,
+                                style = HubType.caption.copy(
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (active) colors.paper else colors.muted,
+                            )
                         }
                     }
                 }
             }
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
         }
 
-        items(state.apps, key = { it.entity.repoFullName }) { item ->
-            AppCard(
-                item = item,
-                viewModel = viewModel,
-                onInstallOrUpdate = { viewModel.installOrUpdateApp(item) },
-                onOpen = { viewModel.launchApp(item.entity.packageName) },
-                onShowDetails = { detailsItem = item },
-            )
+        if (needsPrivateToken) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.warningSoft)
+                        .clickable(onClick = onNavigateToSettings)
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Rewards Auto e Parkspot sono privati: aggiungi un GitHub Token",
+                        style = HubType.caption,
+                        color = colors.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "Configura →",
+                        style = HubType.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.warning,
+                    )
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+            }
+        }
+
+        if (visibleApps.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 40.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Nessuna app in questo filtro",
+                        style = HubType.rowTitle,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = "Tocca Tutte per vedere l'elenco completo.",
+                        style = HubType.caption,
+                        color = colors.muted,
+                    )
+                }
+            }
+        } else {
+            items(visibleApps, key = { it.entity.repoFullName }) { item ->
+                EditorialAppRow(
+                    item = item,
+                    viewModel = viewModel,
+                    onClick = { detailsItem = item },
+                    onPrimaryAction = {
+                        if (item.isInstalled && !item.updateAvailable) {
+                            viewModel.launchApp(item.entity.packageName)
+                        } else {
+                            viewModel.installOrUpdateApp(item)
+                        }
+                    },
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+            }
         }
     }
 
@@ -167,332 +278,349 @@ fun AppsScreen(
     }
 
     detailsItem?.let { item ->
-        AppDetailsDialog(
-            item = item,
-            onDismiss = { detailsItem = null },
-            onRemove = {
-                viewModel.removeRepo(item.entity.repoFullName)
-                detailsItem = null
-            },
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { detailsItem = null },
+            sheetState = sheetState,
+            containerColor = colors.paper,
+            contentColor = colors.ink,
+        ) {
+            AppDetailSheetContent(
+                item = item,
+                onOpen = {
+                    detailsItem = null
+                    viewModel.launchApp(item.entity.packageName)
+                },
+                onInstallOrUpdate = {
+                    detailsItem = null
+                    viewModel.installOrUpdateApp(item)
+                },
+                onRemove = {
+                    viewModel.removeRepo(item.entity.repoFullName)
+                    detailsItem = null
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditorialActionChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    isPrimary: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = HubTheme.colors
+    val bg = when {
+        isPrimary && enabled -> colors.accent
+        isPrimary -> colors.surfaceHigh
+        else -> colors.paper
+    }
+    val fg = when {
+        isPrimary && enabled -> colors.onAccent
+        !enabled -> colors.muted
+        else -> colors.ink
+    }
+    Row(
+        modifier = modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .then(if (!isPrimary) Modifier.border(1.dp, colors.line, RoundedCornerShape(10.dp)) else Modifier)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = HubType.label,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
 @Composable
-private fun SummaryHeaderCard(
-    totalApps: Int,
-    installedCount: Int,
-    updatesCount: Int,
-    backupReadyCount: Int,
-    isRefreshing: Boolean,
-    isUpdatingAll: Boolean,
-    onRefreshAll: () -> Unit,
-    onUpdateAll: () -> Unit,
-    onAddClick: () -> Unit,
-) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-        ),
-        shape = RoundedCornerShape(20.dp),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text(
-                        text = "Le tue app su GitHub",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "$installedCount/$totalApps installate · $backupReadyCount pronte al backup",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FilledTonalButton(onClick = onAddClick, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Aggiungi")
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onRefreshAll,
-                    enabled = !isRefreshing && !isUpdatingAll,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    if (isRefreshing) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Controlla")
-                }
-
-                Button(
-                    onClick = onUpdateAll,
-                    enabled = updatesCount > 0 && !isUpdatingAll && !isRefreshing,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    if (isUpdatingAll) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    } else {
-                        Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (updatesCount > 0) "Aggiorna ($updatesCount)" else "Aggiornate")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppCard(
+private fun EditorialAppRow(
     item: AppUiItem,
     viewModel: AppHubViewModel,
-    onInstallOrUpdate: () -> Unit,
-    onOpen: () -> Unit,
-    onShowDetails: () -> Unit,
+    onClick: () -> Unit,
+    onPrimaryAction: () -> Unit,
 ) {
+    val colors = HubTheme.colors
     val app = item.entity
     val iconBitmap = remember(app.packageName, item.isInstalled) {
         if (item.isInstalled) {
-            viewModel.getAppIcon(app.packageName)?.toBitmap(96, 96)?.asImageBitmap()
+            viewModel.getAppIcon(app.packageName)?.toBitmap(88, 88)?.asImageBitmap()
         } else {
             null
         }
     }
 
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 13.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onShowDetails)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (iconBitmap != null) {
-                    Image(
-                        bitmap = iconBitmap,
-                        contentDescription = app.displayName,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp)),
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = app.displayName.take(2).uppercase(),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = app.displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (app.isPrivate) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "Privato",
-                                modifier = Modifier.size(14.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+            if (iconBitmap != null) {
+                Image(
+                    bitmap = iconBitmap,
+                    contentDescription = app.displayName,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp)),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface)
+                        .border(1.dp, colors.line, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
-                        text = app.repoFullName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                IconButton(onClick = onShowDetails, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = "Dettagli",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = app.displayName.take(2).uppercase(),
+                        style = HubType.monoMedium,
+                        color = colors.ink2,
                     )
                 }
             }
 
-            // Version & status row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                val installedLabel = if (item.isInstalled) {
-                    "Installata v${item.installedVersionName ?: "?"}"
-                } else {
-                    "Non installata"
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = app.displayName,
+                        style = HubType.rowTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (app.isPrivate) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Privato",
+                            tint = colors.muted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    if (!app.lastCheckError.isNullOrBlank()) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = app.lastCheckError,
+                            tint = colors.danger,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
-                val remoteLabel = app.latestVersionName?.let { "GitHub v$it" } ?: "Release non controllata"
+
+                val versionText = when {
+                    !item.isInstalled -> app.latestVersionName?.let { "GitHub v$it · non installata" } ?: "Non installata"
+                    item.updateAvailable -> "v${item.installedVersionName ?: "?"} → v${app.latestVersionName ?: "?"}"
+                    else -> "v${item.installedVersionName ?: "?"}"
+                }
+                val backupText = when {
+                    !item.isInstalled -> ""
+                    item.backupStatus.available -> " · ${formatBytes(item.backupStatus.estimatedBytes)}"
+                    else -> " · backup N/D"
+                }
 
                 Text(
-                    text = "$installedLabel · $remoteLabel",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
+                    text = versionText + backupText,
+                    style = HubType.mono,
+                    color = when {
+                        item.updateAvailable -> colors.warning
+                        !item.isInstalled -> colors.muted
+                        else -> colors.muted
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusPill(
-                    text = when {
-                        item.updateAvailable -> "Aggiornamento"
-                        item.isInstalled -> "Aggiornata"
-                        else -> "Da scaricare"
-                    },
-                    color = when {
-                        item.updateAvailable -> MaterialTheme.colorScheme.primary
-                        item.isInstalled -> MaterialTheme.colorScheme.secondary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-
-                if (item.isInstalled) {
-                    StatusPill(
-                        text = if (item.backupStatus.available) {
-                            "Backup ${formatBytes(item.backupStatus.estimatedBytes)}"
-                        } else {
-                            "Backup N/D"
-                        },
-                        color = if (item.backupStatus.available) {
-                            Color(0xFF059669)
-                        } else {
-                            MaterialTheme.colorScheme.tertiary
-                        },
-                    )
-                }
-
-                if (!app.lastCheckError.isNullOrBlank()) {
-                    Icon(
-                        imageVector = Icons.Rounded.Warning,
-                        contentDescription = app.lastCheckError,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-
             if (item.isBusy) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    text = item.busyMessage ?: "Operazione in corso...",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            } else {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (item.isInstalled) {
-                        OutlinedButton(
-                            onClick = onOpen,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Apri")
-                        }
-                    }
-
-                    val primaryLabel = when {
-                        !item.isInstalled -> "Installa"
-                        item.updateAvailable -> "Aggiorna"
-                        else -> "Reinstalla"
-                    }
-                    val useTonal = item.isInstalled && !item.updateAvailable
-                    if (useTonal) {
-                        FilledTonalButton(
-                            onClick = onInstallOrUpdate,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(primaryLabel)
-                        }
-                    } else {
-                        Button(
-                            onClick = onInstallOrUpdate,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(primaryLabel)
-                        }
-                    }
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.accent,
+                    )
+                    Text(
+                        text = item.busyMessage ?: "...",
+                        style = HubType.mono,
+                        color = colors.accent,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                val actionLabel = when {
+                    !item.isInstalled -> "Installa"
+                    item.updateAvailable -> "Aggiorna"
+                    else -> "Apri"
+                }
+                val highlighted = !item.isInstalled || item.updateAvailable
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (highlighted) colors.accent else colors.surface)
+                        .then(if (!highlighted) Modifier.border(1.dp, colors.line, RoundedCornerShape(8.dp)) else Modifier)
+                        .clickable(onClick = onPrimaryAction)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = HubType.label,
+                        color = if (highlighted) colors.onAccent else colors.ink,
+                    )
                 }
             }
+        }
+
+        if (item.isBusy) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = colors.accent,
+                trackColor = colors.surfaceHigh,
+            )
         }
     }
 }
 
 @Composable
-private fun StatusPill(text: String, color: Color) {
-    Surface(
-        shape = CircleShape,
-        color = color.copy(alpha = 0.14f),
+private fun AppDetailSheetContent(
+    item: AppUiItem,
+    onOpen: () -> Unit,
+    onInstallOrUpdate: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = HubTheme.colors
+    val app = item.entity
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Text(text = app.displayName, style = HubType.screenTitle, color = colors.ink)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.line, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DetailLine("Repository", app.repoFullName)
+            DetailLine("Package", app.packageName)
+            DetailLine("Installata", item.installedVersionName?.let { "v$it" } ?: "No")
+            DetailLine("GitHub", app.latestVersionName?.let { "v$it" } ?: "Non controllata")
+            DetailLine(
+                "Dati locali",
+                if (item.backupStatus.available) formatBytes(item.backupStatus.estimatedBytes) else "Non disponibile",
+            )
+            DetailLine(
+                "Ultimo backup",
+                formatDateTime(app.lastBackupAt) +
+                    if (app.lastBackupBytes > 0) " (${formatBytes(app.lastBackupBytes)})" else "",
+            )
+        }
+
+        if (!app.lastCheckError.isNullOrBlank()) {
+            Text(
+                text = "Errore GitHub: ${app.lastCheckError}",
+                style = HubType.caption,
+                color = colors.danger,
+            )
+        }
+
+        if (!app.latestReleaseNotes.isNullOrBlank()) {
+            Text(
+                text = "Note release ${app.latestTag.orEmpty()}",
+                style = HubType.sectionTitle,
+                color = colors.ink,
+            )
+            Text(
+                text = app.latestReleaseNotes,
+                style = HubType.body,
+                color = colors.ink2,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (item.isInstalled) {
+                OutlinedButton(onClick = onOpen, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Apri")
+                }
+            }
+            Button(
+                onClick = onInstallOrUpdate,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (item.isInstalled) "Aggiorna / Reinstalla" else "Installa")
+            }
+        }
+
+        TextButton(onClick = onRemove, modifier = Modifier.align(Alignment.End)) {
+            Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Rimuovi da AppHub", color = colors.danger)
+        }
+    }
+}
+
+@Composable
+private fun DetailLine(label: String, value: String) {
+    val colors = HubTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = label, style = HubType.caption, color = colors.muted)
+        Spacer(Modifier.width(12.dp))
         Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = color,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            text = value,
+            style = HubType.mono,
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -504,6 +632,7 @@ private fun AddOrDiscoverRepoDialog(
     onAddManual: (repo: String, name: String, pkg: String, isPrivate: Boolean) -> Unit,
     onDiscover: () -> Unit,
 ) {
+    val colors = HubTheme.colors
     var repo by remember { mutableStateOf("${state.githubUsername}/") }
     var displayName by remember { mutableStateOf("") }
     var packageName by remember { mutableStateOf("") }
@@ -511,7 +640,8 @@ private fun AddOrDiscoverRepoDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Aggiungi app da GitHub") },
+        containerColor = colors.paper,
+        title = { Text("Aggiungi app da GitHub", style = HubType.sectionTitle) },
         text = {
             Column(
                 modifier = Modifier
@@ -536,7 +666,8 @@ private fun AddOrDiscoverRepoDialog(
                 if (state.discoveredRepos.isNotEmpty()) {
                     Text(
                         text = "Trovati (${state.discoveredRepos.size}) — tocca per compilare:",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = HubType.caption,
+                        color = colors.muted,
                     )
                     state.discoveredRepos.forEach { d ->
                         Surface(
@@ -548,19 +679,19 @@ private fun AddOrDiscoverRepoDialog(
                                     isPrivate = d.isPrivate
                                 },
                             shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = colors.surface,
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
-                                Text(d.repoFullName, style = MaterialTheme.typography.labelLarge)
+                                Text(d.repoFullName, style = HubType.label, color = colors.ink)
                                 Text(
                                     "${d.latestTag} · ${d.assetName}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = HubType.mono,
+                                    color = colors.muted,
                                 )
                             }
                         }
                     }
-                    HorizontalDivider()
+                    HorizontalDivider(color = colors.line)
                 }
 
                 OutlinedTextField(
@@ -591,67 +722,21 @@ private fun AddOrDiscoverRepoDialog(
                         .clickable { isPrivate = !isPrivate },
                 ) {
                     Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
-                    Text("Repository privato (richiede GitHub Token)")
+                    Text("Repository privato (richiede GitHub Token)", style = HubType.body)
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onAddManual(repo, displayName, packageName, isPrivate) }) {
+            Button(
+                onClick = { onAddManual(repo, displayName, packageName, isPrivate) },
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+            ) {
                 Text("Salva")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("Annulla")
-            }
-        },
-    )
-}
-
-@Composable
-private fun AppDetailsDialog(
-    item: AppUiItem,
-    onDismiss: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    val app = item.entity
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(app.displayName) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Package: ${app.packageName}", style = MaterialTheme.typography.bodySmall)
-                Text("Repository: ${app.repoFullName}", style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "Ultimo backup: ${formatDateTime(app.lastBackupAt)}" +
-                        if (app.lastBackupBytes > 0) " (${formatBytes(app.lastBackupBytes)})" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                if (!app.lastCheckError.isNullOrBlank()) {
-                    Text(
-                        "Errore controllo GitHub: ${app.lastCheckError}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                if (!app.latestReleaseNotes.isNullOrBlank()) {
-                    HorizontalDivider()
-                    Text("Note release ${app.latestTag.orEmpty()}", style = MaterialTheme.typography.labelLarge)
-                    Text(app.latestReleaseNotes, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Chiudi") }
-        },
-        dismissButton = {
-            TextButton(onClick = onRemove) {
-                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Rimuovi")
             }
         },
     )

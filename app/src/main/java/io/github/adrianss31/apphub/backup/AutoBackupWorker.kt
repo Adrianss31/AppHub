@@ -1,22 +1,29 @@
 package io.github.adrianss31.apphub.backup
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import io.github.adrianss31.apphub.BuildConfig
 import io.github.adrianss31.apphub.data.AppHubDatabase
 import io.github.adrianss31.apphub.data.BackupRecordEntity
 import io.github.adrianss31.apphub.data.SecurePrefs
+import io.github.adrianss31.apphub.formatBytes
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -31,13 +38,17 @@ class AutoBackupWorker(
 
     override suspend fun doWork(): Result {
         val prefs = SecurePrefs(applicationContext)
-        if (!prefs.autoBackupEnabled) return Result.success()
+        if (!prefs.autoBackupEnabled && !tags.contains(TAG_MANUAL_RUN)) return Result.success()
 
         val treeUriStr = prefs.autoBackupTreeUri ?: return Result.success()
         val passphrase = prefs.savedPassphrase ?: return Result.success()
         val treeDir = DocumentFile.fromTreeUri(applicationContext, Uri.parse(treeUriStr))
             ?: return Result.retry()
         if (!treeDir.canWrite()) return Result.failure()
+
+        ensureNotificationChannel()
+        runCatching { setForeground(createForegroundInfo("Preparazione backup...")) }
+        setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to "Preparazione backup...", KEY_PROGRESS_BYTES to 0L))
 
         val db = AppHubDatabase.get(applicationContext)
         val apps = db.trackedAppDao().getAll()
@@ -83,6 +94,7 @@ class AutoBackupWorker(
             val docFile = treeDir.createFile("application/octet-stream", fileName)
                 ?: return Result.retry()
 
+            var lastNotifiedAt = 0L
             val entries = applicationContext.contentResolver.openOutputStream(docFile.uri)?.use { out ->
                 BackupArchiveCodec.packEncryptedStreaming(
                     createdAt = now,
@@ -92,7 +104,15 @@ class AutoBackupWorker(
                     sources = sources,
                     passphrase = passphrase,
                     output = out,
-                )
+                ) { idx, total, name, bytes ->
+                    val text = "Backup $idx/$total: $name (${formatBytes(bytes)})"
+                    setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to text, KEY_PROGRESS_BYTES to bytes))
+                    val t = System.currentTimeMillis()
+                    if (t - lastNotifiedAt >= 900L || bytes == 0L) {
+                        lastNotifiedAt = t
+                        runCatching { setForegroundAsync(createForegroundInfo(text)) }
+                    }
+                }
             } ?: return Result.retry()
 
             val sizeBytes = docFile.length().takeIf { it > 0L }
@@ -120,9 +140,54 @@ class AutoBackupWorker(
                 .sortedByDescending { it.lastModified() }
             existingAutos.drop(keep).forEach { old -> runCatching { old.delete() } }
 
+            postResultNotification("Backup completato", "${entries.size} app salvate (${formatBytes(sizeBytes)})")
             Result.success()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            postResultNotification("Backup automatico non riuscito", t.message ?: "Verrà ritentato")
             Result.retry()
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = applicationContext.getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Backup AppHub",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Avanzamento e stato dei backup automatici"
+            }
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun createForegroundInfo(text: String): ForegroundInfo {
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("AppHub · Backup in corso")
+            .setContentText(text)
+            .setOngoing(true)
+            .setSilent(true)
+            .setProgress(0, 0, true)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIF_ID_PROGRESS, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIF_ID_PROGRESS, notification)
+        }
+    }
+
+    private fun postResultNotification(title: String, text: String) {
+        runCatching {
+            val nm = applicationContext.getSystemService(NotificationManager::class.java) ?: return
+            val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(NOTIF_ID_RESULT, notification)
         }
     }
 
@@ -136,8 +201,14 @@ class AutoBackupWorker(
     }.getOrNull()
 
     companion object {
-        private const val WORK_NAME = "apphub_auto_backup"
-        private const val WORK_NOW_NAME = "apphub_auto_backup_now"
+        const val WORK_NAME = "apphub_auto_backup"
+        const val WORK_NOW_NAME = "apphub_auto_backup_now"
+        const val KEY_PROGRESS_TEXT = "progress_text"
+        const val KEY_PROGRESS_BYTES = "progress_bytes"
+        private const val TAG_MANUAL_RUN = "apphub_manual_auto_run"
+        private const val CHANNEL_ID = "apphub_backup"
+        private const val NOTIF_ID_PROGRESS = 4101
+        private const val NOTIF_ID_RESULT = 4102
 
         fun computeInitialDelayMillis(
             nowMillis: Long,
@@ -192,7 +263,9 @@ class AutoBackupWorker(
 
         fun runNow(context: Context) {
             val wm = WorkManager.getInstance(context.applicationContext)
-            val req = OneTimeWorkRequestBuilder<AutoBackupWorker>().build()
+            val req = OneTimeWorkRequestBuilder<AutoBackupWorker>()
+                .addTag(TAG_MANUAL_RUN)
+                .build()
             wm.enqueueUniqueWork(WORK_NOW_NAME, ExistingWorkPolicy.REPLACE, req)
         }
     }
