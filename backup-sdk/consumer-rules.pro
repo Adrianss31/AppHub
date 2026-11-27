@@ -1,0 +1,2 @@
+-keep class io.github.adrianss31.apphub.sdk.AppHubBackupProvider { *; }
+-keep class * extends io.github.adrianss31.apphub.sdk.AppHubBackupProvider { *; }
