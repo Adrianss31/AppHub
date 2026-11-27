@@ -89,6 +89,7 @@ object BackupArchiveCodec {
                 val buffer = ByteArray(64 * 1024)
                 for ((idx, src) in sources.withIndex()) {
                     val dataEntryPath = "apps/${src.packageName}/data.zip"
+                    onProgress(idx + 1, sources.size, src.displayName, 0L)
                     zos.setLevel(Deflater.NO_COMPRESSION)
                     zos.putNextEntry(ZipEntry(dataEntryPath))
                     val digest = MessageDigest.getInstance("SHA-256")

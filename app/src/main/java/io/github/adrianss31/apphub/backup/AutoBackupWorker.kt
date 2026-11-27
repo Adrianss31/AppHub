@@ -24,6 +24,8 @@ import io.github.adrianss31.apphub.data.AppHubDatabase
 import io.github.adrianss31.apphub.data.BackupRecordEntity
 import io.github.adrianss31.apphub.data.SecurePrefs
 import io.github.adrianss31.apphub.formatBytes
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -37,26 +39,45 @@ class AutoBackupWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val isManualRun = tags.contains(TAG_MANUAL_RUN)
         val prefs = SecurePrefs(applicationContext)
-        if (!prefs.autoBackupEnabled && !tags.contains(TAG_MANUAL_RUN)) return Result.success()
+        if (!prefs.autoBackupEnabled && !isManualRun) return Result.success()
 
-        val treeUriStr = prefs.autoBackupTreeUri ?: return Result.success()
-        val passphrase = prefs.savedPassphrase ?: return Result.success()
+        val treeUriStr = prefs.autoBackupTreeUri
+            ?: return if (isManualRun) {
+                Result.failure(workDataOf(KEY_ERROR to "Nessuna cartella di destinazione configurata"))
+            } else {
+                Result.success()
+            }
+        val passphrase = prefs.savedPassphrase
+            ?: return if (isManualRun) {
+                Result.failure(workDataOf(KEY_ERROR to "Nessuna password salvata per il backup automatico"))
+            } else {
+                Result.success()
+            }
         val treeDir = DocumentFile.fromTreeUri(applicationContext, Uri.parse(treeUriStr))
-            ?: return Result.retry()
-        if (!treeDir.canWrite()) return Result.failure()
+            ?: return if (isManualRun) {
+                Result.failure(workDataOf(KEY_ERROR to "Impossibile accedere alla cartella selezionata"))
+            } else {
+                Result.retry()
+            }
+        if (!treeDir.canWrite()) {
+            return Result.failure(workDataOf(KEY_ERROR to "Permessi di scrittura sulla cartella non validi"))
+        }
 
         ensureNotificationChannel()
-        runCatching { setForeground(createForegroundInfo("Preparazione backup...")) }
-        setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to "Preparazione backup...", KEY_PROGRESS_BYTES to 0L))
+        runCatching { setForeground(createForegroundInfo("Scansione app installate...")) }
+        setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to "Scansione app installate...", KEY_PROGRESS_BYTES to 0L))
 
         val db = AppHubDatabase.get(applicationContext)
         val apps = db.trackedAppDao().getAll()
         val bridge = BackupBridgeClient(applicationContext)
+        var createdDocFile: DocumentFile? = null
 
         return try {
             val now = System.currentTimeMillis()
             val sources = apps.mapNotNull { app ->
+                if (isStopped) throw CancellationException("Backup annullato")
                 val status = bridge.pingApp(app.packageName)
                 if (!status.available) return@mapNotNull null
                 val pkgInfo = getInstalledPackageInfo(applicationContext, app.packageName)
@@ -77,7 +98,15 @@ class AutoBackupWorker(
                 )
             }
 
-            if (sources.isEmpty()) return Result.success()
+            if (sources.isEmpty()) {
+                return if (isManualRun) {
+                    val msg = "Nessuna app compatibile ha fornito dati per il backup"
+                    postResultNotification("Backup automatico non riuscito", msg)
+                    Result.failure(workDataOf(KEY_ERROR to msg))
+                } else {
+                    Result.success()
+                }
+            }
 
             val trackedRepos = apps.map {
                 TrackedRepoRecord(
@@ -92,9 +121,11 @@ class AutoBackupWorker(
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
             val fileName = "apphub-auto-$stamp.apphub"
             val docFile = treeDir.createFile("application/octet-stream", fileName)
-                ?: return Result.retry()
+                ?: throw IOException("Impossibile creare il file $fileName nella cartella")
+            createdDocFile = docFile
 
             var lastNotifiedAt = 0L
+            var lastProgressAt = 0L
             val entries = applicationContext.contentResolver.openOutputStream(docFile.uri)?.use { out ->
                 BackupArchiveCodec.packEncryptedStreaming(
                     createdAt = now,
@@ -105,15 +136,21 @@ class AutoBackupWorker(
                     passphrase = passphrase,
                     output = out,
                 ) { idx, total, name, bytes ->
+                    if (isStopped) throw CancellationException("Backup annullato")
                     val text = "Backup $idx/$total: $name (${formatBytes(bytes)})"
-                    setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to text, KEY_PROGRESS_BYTES to bytes))
                     val t = System.currentTimeMillis()
-                    if (t - lastNotifiedAt >= 900L || bytes == 0L) {
+                    if (bytes == 0L || t - lastProgressAt >= 500L) {
+                        lastProgressAt = t
+                        setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to text, KEY_PROGRESS_BYTES to bytes))
+                    }
+                    if (bytes == 0L || t - lastNotifiedAt >= 900L) {
                         lastNotifiedAt = t
                         runCatching { setForegroundAsync(createForegroundInfo(text)) }
                     }
                 }
-            } ?: return Result.retry()
+            } ?: throw IOException("Impossibile aprire lo stream di destinazione")
+
+            if (isStopped) throw CancellationException("Backup annullato")
 
             val sizeBytes = docFile.length().takeIf { it > 0L }
                 ?: entries.sumOf { it.sizeBytes }
@@ -142,9 +179,28 @@ class AutoBackupWorker(
 
             postResultNotification("Backup completato", "${entries.size} app salvate (${formatBytes(sizeBytes)})")
             Result.success()
+        } catch (c: CancellationException) {
+            runCatching { createdDocFile?.delete() }
+            throw c
         } catch (t: Throwable) {
-            postResultNotification("Backup automatico non riuscito", t.message ?: "Verrà ritentato")
-            Result.retry()
+            runCatching { createdDocFile?.delete() }
+            val msg = when (t) {
+                is OutOfMemoryError -> "Memoria insufficiente durante la cifratura"
+                is SecurityException -> "Permesso sulla cartella revocato: riseleziona la cartella"
+                else -> t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            }
+            val nonRetryable = isManualRun ||
+                t is OutOfMemoryError ||
+                t is SecurityException ||
+                runAttemptCount >= 2
+
+            if (nonRetryable) {
+                postResultNotification("Backup automatico non riuscito", msg)
+                Result.failure(workDataOf(KEY_ERROR to msg))
+            } else {
+                postResultNotification("Backup automatico rimandato", "$msg · Verrà ritentato")
+                Result.retry()
+            }
         }
     }
 
@@ -205,7 +261,8 @@ class AutoBackupWorker(
         const val WORK_NOW_NAME = "apphub_auto_backup_now"
         const val KEY_PROGRESS_TEXT = "progress_text"
         const val KEY_PROGRESS_BYTES = "progress_bytes"
-        private const val TAG_MANUAL_RUN = "apphub_manual_auto_run"
+        const val KEY_ERROR = "error_message"
+        const val TAG_MANUAL_RUN = "apphub_manual_auto_run"
         private const val CHANNEL_ID = "apphub_backup"
         private const val NOTIF_ID_PROGRESS = 4101
         private const val NOTIF_ID_RESULT = 4102
@@ -267,6 +324,11 @@ class AutoBackupWorker(
                 .addTag(TAG_MANUAL_RUN)
                 .build()
             wm.enqueueUniqueWork(WORK_NOW_NAME, ExistingWorkPolicy.REPLACE, req)
+        }
+
+        fun cancelNow(context: Context) {
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork(WORK_NOW_NAME)
         }
     }
 }

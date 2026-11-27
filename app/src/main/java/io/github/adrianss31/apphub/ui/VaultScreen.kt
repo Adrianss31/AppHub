@@ -130,15 +130,33 @@ fun VaultScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = if (state.backupInProgress) {
-                        state.backupProgressText ?: "Creazione archivio .apphub..."
-                    } else {
-                        state.autoBackupProgressText ?: "Backup automatico in corso..."
-                    },
-                    style = HubType.monoMedium,
-                    color = colors.ink,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (state.backupInProgress) {
+                            state.backupProgressText ?: "Creazione archivio .apphub..."
+                        } else {
+                            state.autoBackupProgressText ?: "Backup automatico in corso..."
+                        },
+                        style = HubType.monoMedium,
+                        color = colors.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (state.autoBackupRunning && !state.backupInProgress) {
+                        Text(
+                            text = "Annulla",
+                            style = HubType.label,
+                            color = colors.danger,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { viewModel.cancelAutoBackup() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -146,6 +164,42 @@ fun VaultScreen(
                     color = colors.accent,
                     trackColor = colors.surfaceHigh,
                 )
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
+        }
+
+        state.autoBackupError?.let { errorText ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.dangerSoft)
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Error,
+                    contentDescription = null,
+                    tint = colors.danger,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = errorText,
+                    style = HubType.body,
+                    color = colors.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = { viewModel.dismissAutoBackupError() },
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Chiudi",
+                        tint = colors.muted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.line)
         }

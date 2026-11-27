@@ -84,6 +84,7 @@ data class MainUiState(
     val backupProgressText: String? = null,
     val autoBackupRunning: Boolean = false,
     val autoBackupProgressText: String? = null,
+    val autoBackupError: String? = null,
     val loadedArchive: LoadedArchiveState? = null,
     val isInspectingArchive: Boolean = false,
     val restoreInProgress: Boolean = false,
@@ -152,26 +153,54 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
             combine(
                 wm.getWorkInfosForUniqueWorkFlow(AutoBackupWorker.WORK_NAME),
                 wm.getWorkInfosForUniqueWorkFlow(AutoBackupWorker.WORK_NOW_NAME),
-            ) { periodic, now -> periodic + now }.collect { infos ->
-                val active = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
-                val enqueuedNow = infos.firstOrNull {
-                    it.state == WorkInfo.State.ENQUEUED && AutoBackupWorker.WORK_NOW_NAME.isNotEmpty()
+            ) { periodic, now -> periodic to now }.collect { (periodic, now) ->
+                val all = periodic + now
+                val active = all.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                periodicBackupRunning = periodic.any { it.state == WorkInfo.State.RUNNING }
+                val pendingManual = now.firstOrNull {
+                    it.state == WorkInfo.State.ENQUEUED &&
+                        it.tags.contains(AutoBackupWorker.TAG_MANUAL_RUN) &&
+                        it.runAttemptCount == 0
                 }
+                val failedNow = now.firstOrNull { it.state == WorkInfo.State.FAILED }
+                latestFailedAutoWorkId = failedNow?.id?.toString()
                 val running = active != null
                 val progressText = active?.progress?.getString(AutoBackupWorker.KEY_PROGRESS_TEXT)
-                    ?: if (running) "Backup automatico in corso..."
-                    else if (enqueuedNow != null && infos.any { AutoBackupWorker.WORK_NOW_NAME.isNotEmpty() && it.tags.contains("apphub_manual_auto_run") && it.state == WorkInfo.State.ENQUEUED }) {
+                    ?: if (running) {
+                        "Backup automatico in corso..."
+                    } else if (pendingManual != null) {
                         "Avvio backup automatico..."
-                    } else null
-                _uiState.update {
-                    it.copy(
-                        autoBackupRunning = running || progressText != null,
+                    } else {
+                        null
+                    }
+                val workerError = failedNow?.let { info ->
+                    if (info.id.toString() == dismissedFailedAutoWorkId) {
+                        null
+                    } else {
+                        info.outputData.getString(AutoBackupWorker.KEY_ERROR)
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "Backup automatico non riuscito"
+                    }
+                }
+                _uiState.update { prev ->
+                    prev.copy(
+                        autoBackupRunning = running || pendingManual != null,
                         autoBackupProgressText = progressText,
+                        autoBackupError = if (running || pendingManual != null) null else workerError,
                     )
                 }
             }
         }
     }
+
+    @Volatile
+    private var periodicBackupRunning: Boolean = false
+
+    @Volatile
+    private var latestFailedAutoWorkId: String? = null
+
+    @Volatile
+    private var dismissedFailedAutoWorkId: String? = null
 
     fun loadSettingsIntoState() {
         val treeUri = prefs.autoBackupTreeUri
@@ -625,6 +654,7 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (t: Throwable) {
+                runCatching { DocumentFile.fromSingleUri(ctx, destUri)?.delete() }
                 _uiState.update {
                     it.copy(
                         backupInProgress = false,
@@ -985,8 +1015,30 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
             showMessage("Attiva prima il backup automatico con una password salvata")
             return
         }
+        dismissedFailedAutoWorkId = null
+        _uiState.update { it.copy(autoBackupError = null) }
         AutoBackupWorker.runNow(ctx)
         showMessage("Backup automatico avviato in background")
+    }
+
+    fun cancelAutoBackup() {
+        AutoBackupWorker.cancelNow(ctx)
+        if (periodicBackupRunning && prefs.autoBackupEnabled) {
+            AutoBackupWorker.schedule(
+                context = ctx,
+                enabled = true,
+                intervalHours = prefs.autoBackupIntervalHours,
+                hour = prefs.autoBackupHour,
+                minute = prefs.autoBackupMinute,
+                requiresCharging = prefs.autoBackupRequiresCharging,
+            )
+        }
+        showMessage("Backup automatico annullato")
+    }
+
+    fun dismissAutoBackupError() {
+        dismissedFailedAutoWorkId = latestFailedAutoWorkId
+        _uiState.update { it.copy(autoBackupError = null) }
     }
 
     fun savedPassphraseOrNull(): String? = prefs.savedPassphrase
