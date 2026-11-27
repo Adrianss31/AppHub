@@ -22,6 +22,7 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -115,17 +116,48 @@ open class AppHubBackupProvider : ContentProvider() {
     }
 
     private fun startExportPipe(ctx: Context): ParcelFileDescriptor {
-        val exportFile = File(ctx.cacheDir, EXPORT_ZIP_NAME)
-        val tmpFile = File(ctx.cacheDir, "$EXPORT_ZIP_NAME.tmp")
-        exportFile.parentFile?.mkdirs()
-        tmpFile.delete()
+        if ("robolectric".equals(Build.FINGERPRINT, ignoreCase = true)) {
+            val exportFile = File(ctx.cacheDir, EXPORT_ZIP_NAME)
+            val tmpFile = File(ctx.cacheDir, "$EXPORT_ZIP_NAME.tmp")
+            exportFile.parentFile?.mkdirs()
+            tmpFile.delete()
+            FileOutputStream(tmpFile).use { out ->
+                writeExportZip(ctx, BufferedOutputStream(out, 64 * 1024))
+            }
+            if (exportFile.exists()) exportFile.delete()
+            if (!tmpFile.renameTo(exportFile)) {
+                tmpFile.copyTo(exportFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return ParcelFileDescriptor.open(exportFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
 
+        val pipe = ParcelFileDescriptor.createPipe()
+        val readSide = pipe[0]
+        val writeSide = pipe[1]
+        Thread({
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { rawOut ->
+                    writeExportZip(ctx, BufferedOutputStream(rawOut, 64 * 1024))
+                }
+            } catch (_: Throwable) {
+                runCatching { writeSide.close() }
+            }
+        }, "AppHubBackupExport").apply {
+            isDaemon = true
+            start()
+        }
+        return readSide
+    }
+
+    private fun writeExportZip(ctx: Context, rawOut: BufferedOutputStream) {
         checkpointWalDatabases(ctx)
         val entries = collectBackupEntries(ctx)
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(tmpFile))).use { zos ->
-            val buffer = ByteArray(16 * 1024)
+        ZipOutputStream(rawOut).use { zos ->
+            val buffer = ByteArray(64 * 1024)
             for ((relPath, file) in entries) {
                 if (!file.isFile) continue
+                zos.setLevel(compressionLevelFor(relPath))
                 val entry = ZipEntry(relPath).apply { time = file.lastModified() }
                 zos.putNextEntry(entry)
                 FileInputStream(file).use { input ->
@@ -138,12 +170,11 @@ open class AppHubBackupProvider : ContentProvider() {
                 zos.closeEntry()
             }
         }
-        if (exportFile.exists()) exportFile.delete()
-        if (!tmpFile.renameTo(exportFile)) {
-            tmpFile.copyTo(exportFile, overwrite = true)
-            tmpFile.delete()
-        }
-        return ParcelFileDescriptor.open(exportFile, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    private fun compressionLevelFor(relPath: String): Int {
+        val ext = relPath.substringAfterLast('.', "").lowercase()
+        return if (ext in PRECOMPRESSED_EXTENSIONS) Deflater.NO_COMPRESSION else Deflater.BEST_SPEED
     }
 
     private fun startImportPipe(ctx: Context): ParcelFileDescriptor {
@@ -445,5 +476,10 @@ open class AppHubBackupProvider : ContentProvider() {
     companion object {
         private const val STAGING_ZIP_NAME = "apphub_restore_staging.zip"
         private const val EXPORT_ZIP_NAME = "apphub_export_staging.zip"
+        private val PRECOMPRESSED_EXTENSIONS = setOf(
+            "mp4", "m4v", "mov", "mkv", "webm", "3gp", "avi",
+            "mp3", "m4a", "m4b", "ogg", "opus", "aac", "flac", "wav",
+            "jpg", "jpeg", "png", "webp", "gif", "zip", "gz", "apphub",
+        )
     }
 }

@@ -10,6 +10,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 
 data class BackupProviderStatus(
     val available: Boolean,
@@ -50,6 +52,60 @@ class BackupBridgeClient(private val context: Context) {
                 available = false,
                 error = err.message,
             )
+        }
+    }
+
+    suspend fun openExportStream(packageName: String): InputStream = withContext(Dispatchers.IO) {
+        val authority = "$packageName${AppHubBackupProtocol.AUTHORITY_SUFFIX}"
+        val exportUri = Uri.parse("content://$authority/${AppHubBackupProtocol.PATH_EXPORT}")
+        val client = context.contentResolver.acquireUnstableContentProviderClient(authority)
+            ?: throw IOException("Provider backup non trovato per $packageName")
+        val pfd = try {
+            client.openFile(exportUri, "r")
+                ?: throw IOException("Impossibile aprire flusso export per $packageName")
+        } catch (t: Throwable) {
+            runCatching { client.close() }
+            throw t
+        }
+        val baseStream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+        object : InputStream() {
+            override fun read(): Int = baseStream.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = baseStream.read(b, off, len)
+            override fun close() {
+                try {
+                    baseStream.close()
+                } finally {
+                    runCatching { client.close() }
+                }
+            }
+        }
+    }
+
+    suspend fun importAppDataFromStream(
+        packageName: String,
+        streamWriter: (OutputStream) -> Unit,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val authority = "$packageName${AppHubBackupProtocol.AUTHORITY_SUFFIX}"
+            val importUri = Uri.parse("content://$authority/${AppHubBackupProtocol.PATH_IMPORT}")
+            val client = context.contentResolver.acquireUnstableContentProviderClient(authority)
+                ?: throw IOException("Provider backup non trovato per $packageName (installa l'ultima versione)")
+            client.use { cp ->
+                val pfd = cp.openFile(importUri, "w")
+                    ?: throw IOException("Impossibile aprire flusso import per $packageName")
+                ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
+                    streamWriter(out)
+                    out.flush()
+                }
+                val commit = cp.call(AppHubBackupProtocol.METHOD_COMMIT_RESTORE, null, null)
+                    ?: throw IOException("Nessuna risposta da commit_restore per $packageName")
+                if (!commit.getBoolean(AppHubBackupProtocol.KEY_OK, false)) {
+                    val msg = commit.getString(AppHubBackupProtocol.KEY_ERROR)
+                        ?: "Ripristino rifiutato da $packageName"
+                    throw IOException(msg)
+                }
+                commit.getInt(AppHubBackupProtocol.KEY_FILES_RESTORED, 0)
+            }
         }
     }
 

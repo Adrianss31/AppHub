@@ -12,6 +12,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -53,6 +54,15 @@ data class AppBackupPayload(
     val dataZipFile: File,
 )
 
+data class StreamingAppSource(
+    val packageName: String,
+    val displayName: String,
+    val repoFullName: String,
+    val versionName: String,
+    val versionCode: Long,
+    val openStream: suspend () -> InputStream,
+)
+
 object BackupArchiveCodec {
 
     private val json = Json {
@@ -62,6 +72,101 @@ object BackupArchiveCodec {
     }
 
     private const val MANIFEST_ENTRY = "manifest.json"
+
+    suspend fun packEncryptedStreaming(
+        createdAt: Long,
+        deviceModel: String,
+        hubVersion: String,
+        trackedRepos: List<TrackedRepoRecord>,
+        sources: List<StreamingAppSource>,
+        passphrase: String,
+        output: OutputStream,
+        onProgress: (index: Int, total: Int, appName: String, bytesCopied: Long) -> Unit = { _, _, _, _ -> },
+    ): List<BackedUpAppEntry> {
+        val entries = mutableListOf<BackedUpAppEntry>()
+        ArchiveCrypto.openEncryptingStream(output, passphrase).use { encOut ->
+            ZipOutputStream(BufferedOutputStream(encOut, 64 * 1024)).use { zos ->
+                val buffer = ByteArray(64 * 1024)
+                for ((idx, src) in sources.withIndex()) {
+                    val dataEntryPath = "apps/${src.packageName}/data.zip"
+                    zos.setLevel(Deflater.NO_COMPRESSION)
+                    zos.putNextEntry(ZipEntry(dataEntryPath))
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var totalBytes = 0L
+                    var lastReported = 0L
+                    src.openStream().use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            zos.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            totalBytes += read
+                            if (totalBytes - lastReported >= 256 * 1024) {
+                                lastReported = totalBytes
+                                onProgress(idx + 1, sources.size, src.displayName, totalBytes)
+                            }
+                        }
+                    }
+                    zos.closeEntry()
+                    onProgress(idx + 1, sources.size, src.displayName, totalBytes)
+                    val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                    entries += BackedUpAppEntry(
+                        packageName = src.packageName,
+                        displayName = src.displayName,
+                        repoFullName = src.repoFullName,
+                        versionName = src.versionName,
+                        versionCode = src.versionCode,
+                        dataZipEntry = dataEntryPath,
+                        sizeBytes = totalBytes,
+                        sha256 = sha,
+                        backedUpAt = createdAt,
+                    )
+                }
+
+                val manifest = BackupArchiveManifest(
+                    createdAt = createdAt,
+                    deviceModel = deviceModel,
+                    hubVersion = hubVersion,
+                    trackedRepos = trackedRepos,
+                    apps = entries,
+                )
+                zos.setLevel(Deflater.BEST_SPEED)
+                zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
+                zos.write(json.encodeToString(manifest).toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        return entries
+    }
+
+    fun verifyAndStreamAppDataZip(
+        plainZipFile: File,
+        appEntry: BackedUpAppEntry,
+        destOut: OutputStream,
+    ): Long {
+        ZipFile(plainZipFile).use { zip ->
+            val zipEntry = zip.getEntry(appEntry.dataZipEntry)
+                ?: throw IOException("Dati di ${appEntry.displayName} non trovati nell'archivio")
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            var totalBytes = 0L
+            zip.getInputStream(zipEntry).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    destOut.write(buffer, 0, read)
+                    totalBytes += read
+                }
+            }
+            destOut.flush()
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (appEntry.sha256.isNotBlank() && !actualSha.equals(appEntry.sha256, ignoreCase = true)) {
+                throw IOException("Checksum corrotto per ${appEntry.displayName}")
+            }
+            return totalBytes
+        }
+    }
 
     fun packEncrypted(
         manifest: BackupArchiveManifest,

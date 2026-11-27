@@ -53,6 +53,61 @@ object ArchiveCrypto {
         return baos.toByteArray()
     }
 
+    fun openEncryptingStream(output: OutputStream, passphrase: String): OutputStream {
+        require(passphrase.isNotEmpty()) { "La password non può essere vuota" }
+        val rng = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).also(rng::nextBytes)
+        val iv = ByteArray(IV_BYTES).also(rng::nextBytes)
+        val key = deriveKey(passphrase, salt, DEFAULT_ITERATIONS)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+
+        val headerOut = DataOutputStream(output)
+        headerOut.write(MAGIC)
+        headerOut.writeByte(VERSION.toInt())
+        headerOut.write(salt)
+        headerOut.write(iv)
+        headerOut.writeInt(DEFAULT_ITERATIONS)
+        headerOut.flush()
+
+        return object : OutputStream() {
+            private var closed = false
+            private val oneByte = ByteArray(1)
+
+            override fun write(b: Int) {
+                oneByte[0] = b.toByte()
+                write(oneByte, 0, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                val outBytes = cipher.update(b, off, len)
+                if (outBytes != null && outBytes.isNotEmpty()) {
+                    output.write(outBytes)
+                }
+            }
+
+            override fun flush() {
+                output.flush()
+            }
+
+            override fun close() {
+                if (closed) return
+                closed = true
+                try {
+                    val finalBlock = cipher.doFinal()
+                    if (finalBlock != null && finalBlock.isNotEmpty()) {
+                        output.write(finalBlock)
+                    }
+                    output.flush()
+                } finally {
+                    output.close()
+                }
+            }
+        }
+    }
+
     fun encryptStream(input: InputStream, output: OutputStream, passphrase: String) {
         require(passphrase.isNotEmpty()) { "La password non può essere vuota" }
         val rng = SecureRandom()

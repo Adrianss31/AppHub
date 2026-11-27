@@ -10,13 +10,12 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import io.github.adrianss31.apphub.backup.AppBackupPayload
 import io.github.adrianss31.apphub.backup.AutoBackupWorker
-import io.github.adrianss31.apphub.backup.BackedUpAppEntry
 import io.github.adrianss31.apphub.backup.BackupArchiveCodec
 import io.github.adrianss31.apphub.backup.BackupArchiveManifest
 import io.github.adrianss31.apphub.backup.BackupBridgeClient
 import io.github.adrianss31.apphub.backup.BackupProviderStatus
+import io.github.adrianss31.apphub.backup.StreamingAppSource
 import io.github.adrianss31.apphub.backup.TrackedRepoRecord
 import io.github.adrianss31.apphub.data.AppHubDatabase
 import io.github.adrianss31.apphub.data.BackupRecordEntity
@@ -498,43 +497,31 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
 
             val allApps = appDao.getAll()
             val targets = allApps.filter { it.packageName in selectedPackages }
-            val workDir = File(ctx.cacheDir, "manual_backup_${System.currentTimeMillis()}").apply { mkdirs() }
 
             try {
-                val payloads = mutableListOf<AppBackupPayload>()
                 val now = System.currentTimeMillis()
-                for ((idx, app) in targets.withIndex()) {
-                    _uiState.update {
-                        it.copy(backupProgressText = "Backup ${idx + 1}/${targets.size}: ${app.displayName}")
-                    }
-                    val zipFile = File(workDir, "${app.packageName}.zip")
-                    val exported = bridge.exportAppData(app.packageName, zipFile).getOrNull() ?: continue
-                    val sha = withContext(Dispatchers.IO) { BackupArchiveCodec.sha256File(exported) }
+                val sources = targets.mapNotNull { app ->
+                    val status = bridge.pingApp(app.packageName)
+                    if (!status.available) return@mapNotNull null
                     val pkgInfo = getInstalledPkgInfo(app.packageName)
                     val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        pkgInfo?.longVersionCode ?: 0L
+                        pkgInfo?.longVersionCode ?: status.versionCode
                     } else {
                         @Suppress("DEPRECATION")
-                        pkgInfo?.versionCode?.toLong() ?: 0L
+                        pkgInfo?.versionCode?.toLong() ?: status.versionCode
                     }
-                    val vName = pkgInfo?.versionName ?: app.latestVersionName.orEmpty()
-                    payloads += AppBackupPayload(
-                        entry = BackedUpAppEntry(
-                            packageName = app.packageName,
-                            displayName = app.displayName,
-                            repoFullName = app.repoFullName,
-                            versionName = vName,
-                            versionCode = vCode,
-                            dataZipEntry = "apps/${app.packageName}/data.zip",
-                            sizeBytes = exported.length(),
-                            sha256 = sha,
-                            backedUpAt = now,
-                        ),
-                        dataZipFile = exported,
+                    val vName = pkgInfo?.versionName ?: status.versionName.ifBlank { app.latestVersionName.orEmpty() }
+                    StreamingAppSource(
+                        packageName = app.packageName,
+                        displayName = app.displayName,
+                        repoFullName = app.repoFullName,
+                        versionName = vName,
+                        versionCode = vCode,
+                        openStream = { bridge.openExportStream(app.packageName) },
                     )
                 }
 
-                if (payloads.isEmpty()) {
+                if (sources.isEmpty()) {
                     _uiState.update {
                         it.copy(
                             backupInProgress = false,
@@ -545,32 +532,42 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                _uiState.update { it.copy(backupProgressText = "Cifratura archivio .apphub...") }
-                val manifest = BackupArchiveManifest(
-                    createdAt = now,
-                    deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                    hubVersion = BuildConfig.VERSION_NAME,
-                    trackedRepos = allApps.map {
-                        TrackedRepoRecord(
-                            repoFullName = it.repoFullName,
-                            displayName = it.displayName,
-                            packageName = it.packageName,
-                            isPrivate = it.isPrivate,
-                            apkAssetPattern = it.apkAssetPattern,
-                        )
-                    },
-                    apps = payloads.map { it.entry },
-                )
-
-                val totalWritten = withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openOutputStream(destUri)?.use { out ->
-                        BackupArchiveCodec.packEncrypted(manifest, payloads, passphrase, out, workDir)
-                    } ?: throw IllegalStateException("Impossibile scrivere il file selezionato")
-                    queryUriSize(destUri).takeIf { it > 0L } ?: payloads.sumOf { it.entry.sizeBytes }
+                val trackedRepos = allApps.map {
+                    TrackedRepoRecord(
+                        repoFullName = it.repoFullName,
+                        displayName = it.displayName,
+                        packageName = it.packageName,
+                        isPrivate = it.isPrivate,
+                        apkAssetPattern = it.apkAssetPattern,
+                    )
                 }
 
-                for (p in payloads) {
-                    appDao.updateBackupStats(p.entry.packageName, now, p.entry.sizeBytes)
+                val entries = withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openOutputStream(destUri)?.use { out ->
+                        BackupArchiveCodec.packEncryptedStreaming(
+                            createdAt = now,
+                            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                            hubVersion = BuildConfig.VERSION_NAME,
+                            trackedRepos = trackedRepos,
+                            sources = sources,
+                            passphrase = passphrase,
+                            output = out,
+                        ) { idx, total, name, bytes ->
+                            _uiState.update {
+                                it.copy(
+                                    backupProgressText = "Backup $idx/$total: $name (${formatBytes(bytes)})",
+                                )
+                            }
+                        }
+                    } ?: throw IllegalStateException("Impossibile scrivere il file selezionato")
+                }
+
+                val totalWritten = withContext(Dispatchers.IO) {
+                    queryUriSize(destUri).takeIf { it > 0L } ?: entries.sumOf { it.sizeBytes }
+                }
+
+                for (e in entries) {
+                    appDao.updateBackupStats(e.packageName, now, e.sizeBytes)
                 }
                 val fileName = queryUriDisplayName(destUri) ?: defaultBackupFileName()
                 backupDao.insert(
@@ -579,8 +576,8 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                         fileName = fileName,
                         documentUri = destUri.toString(),
                         totalBytes = totalWritten,
-                        appCount = payloads.size,
-                        appPackagesCsv = payloads.joinToString(",") { it.entry.packageName },
+                        appCount = entries.size,
+                        appPackagesCsv = entries.joinToString(",") { it.packageName },
                         isAuto = false,
                     ),
                 )
@@ -589,7 +586,7 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         backupInProgress = false,
                         backupProgressText = null,
-                        snackbarMessage = "Backup completato: ${payloads.size} app salvate (${formatBytes(totalWritten)})",
+                        snackbarMessage = "Backup completato: ${entries.size} app salvate (${formatBytes(totalWritten)})",
                     )
                 }
             } catch (t: Throwable) {
@@ -600,8 +597,6 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                         snackbarMessage = "Errore backup: ${t.message}",
                     )
                 }
-            } finally {
-                workDir.deleteRecursively()
             }
         }
     }
@@ -701,7 +696,6 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
 
             val token = prefs.githubToken.ifBlank { null }
             val apkDir = File(ctx.cacheDir, "restore_apks").apply { mkdirs() }
-            val extractDir = File(ctx.cacheDir, "restore_extract_${System.currentTimeMillis()}").apply { mkdirs() }
 
             try {
                 // Step 1: Download APKs in parallel for apps that need install/update
@@ -806,22 +800,9 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                         continue
                     }
 
-                    val dataZip = File(extractDir, "${entry.packageName}.zip")
-                    val extractRes = withContext(Dispatchers.IO) {
-                        runCatching { BackupArchiveCodec.extractAppDataZip(loaded.plainZipFile, entry, dataZip) }
+                    val importRes = bridge.importAppDataFromStream(entry.packageName) { out ->
+                        BackupArchiveCodec.verifyAndStreamAppDataZip(loaded.plainZipFile, entry, out)
                     }
-                    if (extractRes.isFailure) {
-                        appendRestoreLog(
-                            entry.packageName,
-                            entry.displayName,
-                            "Errore estrazione: ${extractRes.exceptionOrNull()?.message}",
-                            isError = true,
-                        )
-                        continue
-                    }
-
-                    val importRes = bridge.importAppData(entry.packageName, dataZip)
-                    dataZip.delete()
                     importRes.fold(
                         onSuccess = { fileCount ->
                             restoredCount++
@@ -853,7 +834,6 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } finally {
                 apkDir.deleteRecursively()
-                extractDir.deleteRecursively()
             }
         }
     }

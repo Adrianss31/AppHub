@@ -14,8 +14,6 @@ import io.github.adrianss31.apphub.BuildConfig
 import io.github.adrianss31.apphub.data.AppHubDatabase
 import io.github.adrianss31.apphub.data.BackupRecordEntity
 import io.github.adrianss31.apphub.data.SecurePrefs
-import io.github.adrianss31.apphub.data.TrackedAppEntity
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -39,18 +37,12 @@ class AutoBackupWorker(
         val db = AppHubDatabase.get(applicationContext)
         val apps = db.trackedAppDao().getAll()
         val bridge = BackupBridgeClient(applicationContext)
-        val workDir = File(applicationContext.cacheDir, "auto_backup_${System.currentTimeMillis()}")
-        workDir.mkdirs()
 
         return try {
-            val payloads = mutableListOf<AppBackupPayload>()
             val now = System.currentTimeMillis()
-            for (app in apps) {
+            val sources = apps.mapNotNull { app ->
                 val status = bridge.pingApp(app.packageName)
-                if (!status.available) continue
-                val zipFile = File(workDir, "${app.packageName}.zip")
-                val exported = bridge.exportAppData(app.packageName, zipFile).getOrNull() ?: continue
-                val sha = BackupArchiveCodec.sha256File(exported)
+                if (!status.available) return@mapNotNull null
                 val pkgInfo = getInstalledPackageInfo(applicationContext, app.packageName)
                 val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     pkgInfo?.longVersionCode ?: status.versionCode
@@ -59,54 +51,50 @@ class AutoBackupWorker(
                     pkgInfo?.versionCode?.toLong() ?: status.versionCode
                 }
                 val vName = pkgInfo?.versionName ?: status.versionName
-                payloads += AppBackupPayload(
-                    entry = BackedUpAppEntry(
-                        packageName = app.packageName,
-                        displayName = app.displayName,
-                        repoFullName = app.repoFullName,
-                        versionName = vName,
-                        versionCode = vCode,
-                        dataZipEntry = "apps/${app.packageName}/data.zip",
-                        sizeBytes = exported.length(),
-                        sha256 = sha,
-                        backedUpAt = now,
-                    ),
-                    dataZipFile = exported,
+                StreamingAppSource(
+                    packageName = app.packageName,
+                    displayName = app.displayName,
+                    repoFullName = app.repoFullName,
+                    versionName = vName,
+                    versionCode = vCode,
+                    openStream = { bridge.openExportStream(app.packageName) },
                 )
             }
 
-            if (payloads.isEmpty()) return Result.success()
+            if (sources.isEmpty()) return Result.success()
 
-            val manifest = BackupArchiveManifest(
-                createdAt = now,
-                deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                hubVersion = BuildConfig.VERSION_NAME,
-                trackedRepos = apps.map {
-                    TrackedRepoRecord(
-                        repoFullName = it.repoFullName,
-                        displayName = it.displayName,
-                        packageName = it.packageName,
-                        isPrivate = it.isPrivate,
-                        apkAssetPattern = it.apkAssetPattern,
-                    )
-                },
-                apps = payloads.map { it.entry },
-            )
+            val trackedRepos = apps.map {
+                TrackedRepoRecord(
+                    repoFullName = it.repoFullName,
+                    displayName = it.displayName,
+                    packageName = it.packageName,
+                    isPrivate = it.isPrivate,
+                    apkAssetPattern = it.apkAssetPattern,
+                )
+            }
 
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
             val fileName = "apphub-auto-$stamp.apphub"
             val docFile = treeDir.createFile("application/octet-stream", fileName)
                 ?: return Result.retry()
 
-            applicationContext.contentResolver.openOutputStream(docFile.uri)?.use { out ->
-                BackupArchiveCodec.packEncrypted(manifest, payloads, passphrase, out, workDir)
+            val entries = applicationContext.contentResolver.openOutputStream(docFile.uri)?.use { out ->
+                BackupArchiveCodec.packEncryptedStreaming(
+                    createdAt = now,
+                    deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                    hubVersion = BuildConfig.VERSION_NAME,
+                    trackedRepos = trackedRepos,
+                    sources = sources,
+                    passphrase = passphrase,
+                    output = out,
+                )
             } ?: return Result.retry()
 
             val sizeBytes = docFile.length().takeIf { it > 0L }
-                ?: payloads.sumOf { it.entry.sizeBytes }
+                ?: entries.sumOf { it.sizeBytes }
 
-            for (p in payloads) {
-                db.trackedAppDao().updateBackupStats(p.entry.packageName, now, p.entry.sizeBytes)
+            for (e in entries) {
+                db.trackedAppDao().updateBackupStats(e.packageName, now, e.sizeBytes)
             }
             db.backupRecordDao().insert(
                 BackupRecordEntity(
@@ -114,8 +102,8 @@ class AutoBackupWorker(
                     fileName = docFile.name ?: fileName,
                     documentUri = docFile.uri.toString(),
                     totalBytes = sizeBytes,
-                    appCount = payloads.size,
-                    appPackagesCsv = payloads.joinToString(",") { it.entry.packageName },
+                    appCount = entries.size,
+                    appPackagesCsv = entries.joinToString(",") { it.packageName },
                     isAuto = true,
                 ),
             )
@@ -130,8 +118,6 @@ class AutoBackupWorker(
             Result.success()
         } catch (_: Throwable) {
             Result.retry()
-        } finally {
-            workDir.deleteRecursively()
         }
     }
 
