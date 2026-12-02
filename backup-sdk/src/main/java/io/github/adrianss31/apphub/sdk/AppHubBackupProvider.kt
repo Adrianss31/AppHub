@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -136,12 +137,16 @@ open class AppHubBackupProvider : ContentProvider() {
         val readSide = pipe[0]
         val writeSide = pipe[1]
         Thread({
+            var rawOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
             try {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { rawOut ->
-                    writeExportZip(ctx, BufferedOutputStream(rawOut, 64 * 1024))
-                }
-            } catch (_: Throwable) {
-                runCatching { writeSide.close() }
+                rawOut = ParcelFileDescriptor.AutoCloseOutputStream(writeSide)
+                writeExportZip(ctx, BufferedOutputStream(rawOut, 64 * 1024))
+            } catch (t: Throwable) {
+                Log.e(LOG_TAG, "Export pipe failed for ${ctx.packageName}", t)
+                runCatching { writeSide.closeWithError(t.message ?: t.javaClass.simpleName) }
+                    .onFailure {
+                        runCatching { rawOut?.close() ?: writeSide.close() }
+                    }
             }
         }, "AppHubBackupExport").apply {
             isDaemon = true
@@ -474,6 +479,7 @@ open class AppHubBackupProvider : ContentProvider() {
     }
 
     companion object {
+        private const val LOG_TAG = "AppHubBackupProvider"
         private const val STAGING_ZIP_NAME = "apphub_restore_staging.zip"
         private const val EXPORT_ZIP_NAME = "apphub_export_staging.zip"
         private val PRECOMPRESSED_EXTENSIONS = setOf(

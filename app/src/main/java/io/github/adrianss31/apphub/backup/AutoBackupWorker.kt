@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.Constraints
@@ -25,6 +27,10 @@ import io.github.adrianss31.apphub.data.BackupRecordEntity
 import io.github.adrianss31.apphub.data.SecurePrefs
 import io.github.adrianss31.apphub.formatBytes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -65,20 +71,44 @@ class AutoBackupWorker(
             return Result.failure(workDataOf(KEY_ERROR to "Permessi di scrittura sulla cartella non validi"))
         }
 
-        ensureNotificationChannel()
-        runCatching { setForeground(createForegroundInfo("Scansione app installate...")) }
-        setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to "Scansione app installate...", KEY_PROGRESS_BYTES to 0L))
+        if (!activeRunMutex.tryLock()) {
+            return if (isManualRun) {
+                Result.failure(workDataOf(KEY_ERROR to "Un backup automatico è già in corso"))
+            } else {
+                Result.success()
+            }
+        }
 
-        val db = AppHubDatabase.get(applicationContext)
-        val apps = db.trackedAppDao().getAll()
-        val bridge = BackupBridgeClient(applicationContext)
-        var createdDocFile: DocumentFile? = null
+        val wakeLock = acquireWakeLock()
+        var tempDocFile: DocumentFile? = null
 
         return try {
+            ensureNotificationChannel()
+            val inForeground = runCatching {
+                setForeground(createForegroundInfo("Scansione app installate..."))
+                true
+            }.getOrElse { err ->
+                Log.w(TAG, "Impossibile avviare Foreground Service per il backup: ${err.message}")
+                false
+            }
+            setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to "Scansione app installate...", KEY_PROGRESS_BYTES to 0L))
+
+            // Clean up orphaned temporary files left behind by previous interrupted/killed runs
+            cleanupOrphanedTempFiles(treeDir)
+
+            val db = AppHubDatabase.get(applicationContext)
+            val apps = db.trackedAppDao().getAll()
+            val bridge = BackupBridgeClient(applicationContext)
+
             val now = System.currentTimeMillis()
             val sources = apps.mapNotNull { app ->
                 if (isStopped) throw CancellationException("Backup annullato")
-                val status = bridge.pingApp(app.packageName)
+                var status = bridge.pingApp(app.packageName)
+                if (!status.available && status.error != null) {
+                    delay(500L)
+                    if (isStopped) throw CancellationException("Backup annullato")
+                    status = bridge.pingApp(app.packageName)
+                }
                 if (!status.available) return@mapNotNull null
                 val pkgInfo = getInstalledPackageInfo(applicationContext, app.packageName)
                 val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -119,10 +149,11 @@ class AutoBackupWorker(
             }
 
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
-            val fileName = "apphub-auto-$stamp.apphub"
-            val docFile = treeDir.createFile("application/octet-stream", fileName)
-                ?: throw IOException("Impossibile creare il file $fileName nella cartella")
-            createdDocFile = docFile
+            val finalFileName = "$AUTO_BACKUP_PREFIX$stamp$FINAL_EXTENSION"
+            val tempFileName = "$AUTO_BACKUP_PREFIX$stamp$TEMP_EXTENSION"
+            val docFile = treeDir.createFile("application/octet-stream", tempFileName)
+                ?: throw IOException("Impossibile creare il file temporaneo $tempFileName nella cartella")
+            tempDocFile = docFile
 
             var lastNotifiedAt = 0L
             var lastProgressAt = 0L
@@ -135,6 +166,8 @@ class AutoBackupWorker(
                     sources = sources,
                     passphrase = passphrase,
                     output = out,
+                    verifyZipTail = true,
+                    isCancelled = { isStopped },
                 ) { idx, total, name, bytes ->
                     if (isStopped) throw CancellationException("Backup annullato")
                     val text = "Backup $idx/$total: $name (${formatBytes(bytes)})"
@@ -143,7 +176,7 @@ class AutoBackupWorker(
                         lastProgressAt = t
                         setProgressAsync(workDataOf(KEY_PROGRESS_TEXT to text, KEY_PROGRESS_BYTES to bytes))
                     }
-                    if (bytes == 0L || t - lastNotifiedAt >= 900L) {
+                    if (inForeground && (bytes == 0L || t - lastNotifiedAt >= 900L)) {
                         lastNotifiedAt = t
                         runCatching { setForegroundAsync(createForegroundInfo(text)) }
                     }
@@ -151,6 +184,12 @@ class AutoBackupWorker(
             } ?: throw IOException("Impossibile aprire lo stream di destinazione")
 
             if (isStopped) throw CancellationException("Backup annullato")
+
+            // Atomically promote the completed temporary archive to its final .apphub name
+            if (!docFile.renameTo(finalFileName)) {
+                throw IOException("Impossibile finalizzare l'archivio $finalFileName")
+            }
+            tempDocFile = null
 
             val sizeBytes = docFile.length().takeIf { it > 0L }
                 ?: entries.sumOf { it.sizeBytes }
@@ -161,7 +200,7 @@ class AutoBackupWorker(
             db.backupRecordDao().insert(
                 BackupRecordEntity(
                     createdAt = now,
-                    fileName = docFile.name ?: fileName,
+                    fileName = docFile.name ?: finalFileName,
                     documentUri = docFile.uri.toString(),
                     totalBytes = sizeBytes,
                     appCount = entries.size,
@@ -170,20 +209,28 @@ class AutoBackupWorker(
                 ),
             )
 
-            // Prune oldest auto backups beyond retention count
-            val keep = prefs.autoBackupKeepCount
-            val existingAutos = treeDir.listFiles()
-                .filter { it.isFile && (it.name?.startsWith("apphub-auto-") == true) }
-                .sortedByDescending { it.lastModified() }
-            existingAutos.drop(keep).forEach { old -> runCatching { old.delete() } }
+            // Prune oldest completed auto backups beyond retention count (never counts .tmp files)
+            val keep = prefs.autoBackupKeepCount.coerceAtLeast(1)
+            val completedAutos = treeDir.listFiles()
+                .filter { it.isFile && isCompletedAutoBackupFile(it.name) && it.length() > 0L }
+            selectExpiredAutoBackups(
+                files = completedAutos,
+                keepCount = keep,
+                nameOf = { it.name.orEmpty() },
+                lastModifiedOf = { it.lastModified() },
+            ).forEach { old -> runCatching { old.delete() } }
 
             postResultNotification("Backup completato", "${entries.size} app salvate (${formatBytes(sizeBytes)})")
             Result.success()
         } catch (c: CancellationException) {
-            runCatching { createdDocFile?.delete() }
+            withContext(NonCancellable) {
+                runCatching { tempDocFile?.delete() }
+            }
             throw c
         } catch (t: Throwable) {
-            runCatching { createdDocFile?.delete() }
+            withContext(NonCancellable) {
+                runCatching { tempDocFile?.delete() }
+            }
             val msg = when (t) {
                 is OutOfMemoryError -> "Memoria insufficiente durante la cifratura"
                 is SecurityException -> "Permesso sulla cartella revocato: riseleziona la cartella"
@@ -201,6 +248,27 @@ class AutoBackupWorker(
                 postResultNotification("Backup automatico rimandato", "$msg · Verrà ritentato")
                 Result.retry()
             }
+        } finally {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+            activeRunMutex.unlock()
+        }
+    }
+
+    private fun acquireWakeLock(): PowerManager.WakeLock? = runCatching {
+        val pm = applicationContext.getSystemService(PowerManager::class.java) ?: return@runCatching null
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+            setReferenceCounted(false)
+            acquire(WAKE_LOCK_TIMEOUT_MS)
+        }
+    }.getOrNull()
+
+    private fun cleanupOrphanedTempFiles(treeDir: DocumentFile) {
+        runCatching {
+            treeDir.listFiles()
+                .filter { it.isFile && isAutoBackupTempFile(it.name) }
+                .forEach { stale -> runCatching { stale.delete() } }
         }
     }
 
@@ -257,6 +325,15 @@ class AutoBackupWorker(
     }.getOrNull()
 
     companion object {
+        private const val TAG = "AutoBackupWorker"
+        private const val WAKE_LOCK_TAG = "apphub:auto_backup"
+        private val WAKE_LOCK_TIMEOUT_MS = TimeUnit.HOURS.toMillis(2)
+        private val activeRunMutex = Mutex()
+
+        const val AUTO_BACKUP_PREFIX = "apphub-auto-"
+        const val FINAL_EXTENSION = ".apphub"
+        const val TEMP_EXTENSION = ".apphub.tmp"
+
         const val WORK_NAME = "apphub_auto_backup"
         const val WORK_NOW_NAME = "apphub_auto_backup_now"
         const val KEY_PROGRESS_TEXT = "progress_text"
@@ -266,6 +343,33 @@ class AutoBackupWorker(
         private const val CHANNEL_ID = "apphub_backup"
         private const val NOTIF_ID_PROGRESS = 4101
         private const val NOTIF_ID_RESULT = 4102
+
+        fun isAutoBackupTempFile(name: String?): Boolean =
+            name != null &&
+                name.startsWith(AUTO_BACKUP_PREFIX) &&
+                name.endsWith(TEMP_EXTENSION)
+
+        fun isCompletedAutoBackupFile(name: String?): Boolean =
+            name != null &&
+                name.startsWith(AUTO_BACKUP_PREFIX) &&
+                name.endsWith(FINAL_EXTENSION) &&
+                !name.endsWith(TEMP_EXTENSION)
+
+        fun <T> selectExpiredAutoBackups(
+            files: List<T>,
+            keepCount: Int,
+            nameOf: (T) -> String,
+            lastModifiedOf: (T) -> Long,
+        ): List<T> {
+            val safeKeep = keepCount.coerceAtLeast(1)
+            return files
+                .filter { isCompletedAutoBackupFile(nameOf(it)) }
+                .sortedWith(
+                    compareByDescending<T> { lastModifiedOf(it) }
+                        .thenByDescending { nameOf(it) },
+                )
+                .drop(safeKeep)
+        }
 
         fun computeInitialDelayMillis(
             nowMillis: Long,
@@ -293,6 +397,7 @@ class AutoBackupWorker(
             hour: Int = 3,
             minute: Int = 0,
             requiresCharging: Boolean = true,
+            replaceExisting: Boolean = true,
         ) {
             val wm = WorkManager.getInstance(context.applicationContext)
             if (!enabled) {
@@ -301,6 +406,7 @@ class AutoBackupWorker(
             }
             val constraints = Constraints.Builder()
                 .setRequiresCharging(requiresCharging)
+                .setRequiresBatteryNotLow(!requiresCharging)
                 .setRequiresStorageNotLow(true)
                 .build()
             val delayMs = computeInitialDelayMillis(System.currentTimeMillis(), hour, minute)
@@ -311,9 +417,14 @@ class AutoBackupWorker(
                 .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                 .setConstraints(constraints)
                 .build()
+            val policy = if (replaceExisting) {
+                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            }
             wm.enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
+                policy,
                 req,
             )
         }

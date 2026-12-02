@@ -29,6 +29,7 @@ class AppHubApplication : Application() {
                 hour = prefs.autoBackupHour,
                 minute = prefs.autoBackupMinute,
                 requiresCharging = prefs.autoBackupRequiresCharging,
+                replaceExisting = false,
             )
         }
     }
