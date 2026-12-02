@@ -218,7 +218,12 @@ class AutoBackupWorker(
                 keepCount = keep,
                 nameOf = { it.name.orEmpty() },
                 lastModifiedOf = { it.lastModified() },
-            ).forEach { old -> runCatching { old.delete() } }
+            ).forEach { old ->
+                val oldUri = old.uri.toString()
+                if (runCatching { old.delete() }.getOrDefault(false)) {
+                    runCatching { db.backupRecordDao().deleteByDocumentUri(oldUri) }
+                }
+            }
 
             postResultNotification("Backup completato", "${entries.size} app salvate (${formatBytes(sizeBytes)})")
             Result.success()

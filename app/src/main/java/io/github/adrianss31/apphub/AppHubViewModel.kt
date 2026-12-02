@@ -262,7 +262,55 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
             providerCache.value = newStatuses
             _uiState.update { it.copy(canInstallPackages = ApkInstaller.canRequestPackageInstalls(ctx)) }
             rebuildAppList(apps)
+            pruneMissingBackupRecords()
         }
+    }
+
+    fun pruneMissingBackupRecords() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val records = backupDao.getAll()
+            for (rec in records) {
+                if (resolveExistingBackupUri(rec) == null) {
+                    backupDao.deleteById(rec.id)
+                }
+            }
+        }
+    }
+
+    fun resolveBackupUriForShare(
+        record: BackupRecordEntity,
+        onReady: (Uri) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val uri = withContext(Dispatchers.IO) { resolveExistingBackupUri(record) }
+            if (uri != null) {
+                onReady(uri)
+            } else {
+                withContext(Dispatchers.IO) { backupDao.deleteById(record.id) }
+                showMessage("Il file ${record.fileName} non esiste più ed è stato rimosso dalla cronologia")
+            }
+        }
+    }
+
+    private fun resolveExistingBackupUri(record: BackupRecordEntity): Uri? {
+        val parsed = runCatching { Uri.parse(record.documentUri) }.getOrNull()
+        if (parsed != null) {
+            val exists = runCatching {
+                DocumentFile.fromSingleUri(ctx, parsed)?.exists() == true
+            }.getOrDefault(false)
+            if (exists) return parsed
+        }
+        if (record.isAuto) {
+            val treeStr = prefs.autoBackupTreeUri ?: return null
+            val fallback = runCatching {
+                DocumentFile.fromTreeUri(ctx, Uri.parse(treeStr))
+                    ?.findFile(record.fileName)
+                    ?.takeIf { it.isFile && it.exists() }
+                    ?.uri
+            }.getOrNull()
+            if (fallback != null) return fallback
+        }
+        return null
     }
 
     fun refreshAllFromGitHub() {
@@ -632,6 +680,12 @@ class AppHubViewModel(application: Application) : AndroidViewModel(application) 
 
                 for (e in entries) {
                     appDao.updateBackupStats(e.packageName, now, e.sizeBytes)
+                }
+                runCatching {
+                    ctx.contentResolver.takePersistableUriPermission(
+                        destUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
                 }
                 val fileName = queryUriDisplayName(destUri) ?: defaultBackupFileName()
                 backupDao.insert(

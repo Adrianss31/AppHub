@@ -78,11 +78,17 @@ interface BackupRecordDao {
     @Query("SELECT * FROM backup_records ORDER BY createdAt DESC LIMIT 50")
     fun observeAll(): Flow<List<BackupRecordEntity>>
 
+    @Query("SELECT * FROM backup_records ORDER BY createdAt DESC")
+    suspend fun getAll(): List<BackupRecordEntity>
+
     @Insert
     suspend fun insert(record: BackupRecordEntity): Long
 
     @Query("DELETE FROM backup_records WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM backup_records WHERE documentUri = :documentUri")
+    suspend fun deleteByDocumentUri(documentUri: String)
 }
 
 @Database(

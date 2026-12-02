@@ -1,6 +1,10 @@
 package io.github.adrianss31.apphub.ui
 
+import android.app.Activity
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -521,7 +526,7 @@ private fun BackupSegment(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                        .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -546,6 +551,21 @@ private fun BackupSegment(
                         style = HubType.monoMedium,
                         color = colors.ink2,
                     )
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(
+                        onClick = {
+                            viewModel.resolveBackupUriForShare(rec) { shareUri ->
+                                launchBackupShareSheet(context, shareUri, rec.fileName)
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Condividi backup",
+                            tint = colors.ink2,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
             }
@@ -911,4 +931,19 @@ fun PassphrasePromptDialog(
             TextButton(onClick = onDismiss) { Text("Annulla") }
         },
     )
+}
+
+private fun launchBackupShareSheet(context: Context, uri: Uri, fileName: String) {
+    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "application/octet-stream"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, fileName)
+        clipData = ClipData.newUri(context.contentResolver, fileName, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(sendIntent, "Condividi $fileName").apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(chooser) }
 }
