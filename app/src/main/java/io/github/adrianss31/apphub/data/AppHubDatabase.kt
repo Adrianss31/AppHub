@@ -168,5 +168,12 @@ object DefaultCatalog {
             isPrivate = false,
             sortOrder = 8,
         ),
+        TrackedAppEntity(
+            repoFullName = "Adrianss31/foglia",
+            displayName = "Foglia",
+            packageName = "io.github.adrianss31.foglia",
+            isPrivate = false,
+            sortOrder = 9,
+        ),
     )
 }

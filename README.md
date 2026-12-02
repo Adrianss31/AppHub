@@ -14,4 +14,5 @@ Personal Android App Hub for managing your GitHub Releases apps, creating encryp
 - Spese (`Adrianss31/spese`)
 - SwitchPulse (`Adrianss31/SwitchPulse`)
 - Parkspot (`Adrianss31/park-spot`)
+- Foglia (`Adrianss31/foglia`)
 - AppHub (`Adrianss31/AppHub`)
